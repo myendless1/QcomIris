@@ -549,6 +549,7 @@ struct Session {
     uint32_t encFinishType = cc("ecfr");
     int32_t encProfile = -1, encLevel = -1, encAllowBFrames = 0, encFullRange = -1;
     bool encRealTime = false;
+    bool encLowLatency = false;
 #endif
 
     // The host's own requests to the guest (Dbuf, Demt) and the guest's replies to them.
@@ -1851,6 +1852,8 @@ void setEncoderProperty(Session *s, const uint8_t *m, uint32_t n) {
         s->encFrameRate = iv > 240 ? 240u : uint32_t(iv);
     } else if (!strcmp(name, "RealTime") && plistInt(val.value, val.size, iv)) {
         s->encRealTime = iv != 0;
+    } else if (!strcmp(name, "EnableLowLatencyRateControl") && plistInt(val.value, val.size, iv)) {
+        s->encLowLatency = iv != 0;
     } else if (!strcmp(name, "AllowFrameReordering") && plistInt(val.value, val.size, iv)) {
         // emitEncoded() always sends invalid DTS (no reordering); force B-frames off even when requested.
         (void)iv;
@@ -3102,7 +3105,7 @@ void pixelBufferAttributes(Session *s) {
                          p->string("PlaneAlignment"), p->string("IOSurfaceProperties"), p->string("ExtendedPixelsBottom")};
     // Planes aligned to the host's pages for P3: CoreVideo puts the luma 512 bytes into the surface at 256, and the device takes
     // only page-aligned guest memory (udmabuf); at 4096 the luma starts at 4096 and the chroma right after its padded rows.
-    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 64 : 128),
+    const int values[7] = {p->integer(s->width), p->integer(s->height), p->array(&format, 1), p->integer(s->tenBit ? 256 : 128),
                            p->integer(directLayout() ? 4096 : 256),
                            p->dict(nullptr, nullptr, 0), p->integer(s->extendBottom)};
     const int attributes = p->dict(keys, values, s->extendBottom ? 7 : 6);
@@ -3903,6 +3906,13 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
                 handled = true; isBool = true;
 #ifdef QCOM_IRIS_ENABLE_ENCODER
                 boolVal = s ? s->encRealTime : false;
+#else
+                boolVal = false;
+#endif
+            } else if (!strcmp(name, "EnableLowLatencyRateControl")) {
+                handled = true; isBool = true;
+#ifdef QCOM_IRIS_ENABLE_ENCODER
+                boolVal = s ? s->encLowLatency : false;
 #else
                 boolVal = false;
 #endif
