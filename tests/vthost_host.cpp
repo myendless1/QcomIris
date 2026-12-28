@@ -78,7 +78,7 @@ struct FakeSurface {
     uint32_t plane0Off, plane1Off;
     uint8_t *mem;
     size_t size;
-    bool requirePort;
+    IOReturn portErr;
     int refCount;
 };
 
@@ -86,7 +86,8 @@ static std::mutex gSurfMu;
 static std::map<uint32_t, FakeSurface> gSurfaces;
 static std::atomic<uint32_t> gSurfaceReleases{0};
 
-static FakeSurface *createSurface(uint32_t id, uint32_t format, uint32_t w, uint32_t h, bool requirePort = false) {
+static FakeSurface *createSurface(uint32_t id, uint32_t format, uint32_t w, uint32_t h,
+                                  IOReturn portErr = kIOReturnSuccess) {
     const uint32_t bpp = (format == cc("x420") || format == cc("xf20")) ? 2 : 1;
     const uint32_t stride = ((w * bpp) + 255u) & ~255u;
     const uint32_t hAlign = (h + 31u) & ~31u;
@@ -96,7 +97,7 @@ static FakeSurface *createSurface(uint32_t id, uint32_t format, uint32_t w, uint
     void *mem = nullptr;
     CHECK(posix_memalign(&mem, 4096, total) == 0);
     memset(mem, 0, total);
-    FakeSurface s{id, format, w, h, stride, p0, p1, static_cast<uint8_t *>(mem), total, requirePort, 0};
+    FakeSurface s{id, format, w, h, stride, p0, p1, static_cast<uint8_t *>(mem), total, portErr, 0};
     std::lock_guard<std::mutex> lk(gSurfMu);
     gSurfaces[id] = s;
     return &gSurfaces[id];
@@ -158,7 +159,7 @@ public:
             uint32_t id = uint32_t(a->scalarInput[0]);
             auto it = gSurfaces.find(id);
             if (it == gSurfaces.end()) return kIOReturnBadArgument;
-            if (it->second.requirePort) return kIOReturnNotPermitted;
+            if (it->second.portErr != kIOReturnSuccess) return it->second.portErr;
             it->second.refCount++;
             fillLockResult(it->second, a->structureOutput);
             return kIOReturnSuccess;
@@ -1167,7 +1168,7 @@ static void testVtDecode(GuestHarness &g, uint32_t codec, uint16_t w, uint16_t h
         CHECK(fw.decodeOrder);
         if (codec == cc("av01")) {
             CHECK(fw.sawPartialBuf && !fw.sawNonComvBuf);
-            CHECK(fw.sawUbwcProp && fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
+            CHECK(!fw.sawUbwcProp && fw.sawFilmGrainOpsc && fw.sawSuperBlockOpsc);
             if (expectDupSeqSuppressed) CHECK(fw.lastInputBytes == frame1.size());
         } else if (codec == cc("hvc1")) {
             CHECK(fw.sawTierVal == 1);
@@ -1220,8 +1221,8 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         Param enc;
         CHECK(param(rep.raw.data(), uint32_t(rep.raw.size()), cc(",enc"), enc));
         std::vector<uint8_t> raw(enc.value, enc.value + enc.size);
-        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.unixnu.videoencoder.iris.avc"), 32));
-        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.unixnu.videoencoder.iris.hevc"), 33));
+        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.apple.videotoolbox.videoencoder.ave.avc"), 43));
+        CHECK(containsBytes(raw, reinterpret_cast<const uint8_t *>("com.apple.videotoolbox.videoencoder.ave.hevc"), 44));
     }
 
     /* +enc */
@@ -1241,6 +1242,17 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         const uint64_t req = g.sendSimple(cc("esup"), uuid);
         GuestMsg rep = g.waitReply(cc("esup"), req);
         int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+        for (const char *prop : {
+                "MaxKeyFrameInterval",
+                "AverageBitRate",
+                "ExpectedFrameRate",
+                "AllowFrameReordering",
+                "ProfileLevel",
+                "RealTime",
+                "EnableLowLatencyRateControl",
+            }) {
+            CHECK(containsBytes(rep.raw, reinterpret_cast<const uint8_t *>(prop), strlen(prop)));
+        }
 
         Plist p;
         const int key = p.string("UsingHardwareAcceleratedVideoEncoder");
@@ -1309,6 +1321,19 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
     sendEsetInt("AverageBitRate", isHevc ? 12000000 : 8000000);
     sendEsetInt("MaxKeyFrameInterval", 60);
     sendEsetInt("ExpectedFrameRate", 60);
+    /* Verify ecop readback for MaxKeyFrameInterval returns err == 0. */
+    {
+        Plist p;
+        const int key = p.string("MaxKeyFrameInterval");
+        uint8_t buf[256];
+        const uint64_t req = g.nextReq++;
+        Writer wr(buf, sizeof buf);
+        wr.header(cc("ecop"), FlagRequest, uuid, req);
+        wr.plist(cc(",key"), p, key);
+        CHECK(vt_host_message(g.host, buf, wr.size(), nullptr, 0) == 0);
+        GuestMsg rep = g.waitReply(cc("ecop"), req);
+        int32_t err = -1; CHECK(paramS32(rep.raw.data(), uint32_t(rep.raw.size()), cc(",err"), err) && err == 0);
+    }
     /* Request AllowFrameReordering=true (and integer 1): must still force B-frames=0 to preserve invalid-DTS contract. */
     sendEsetBool("AllowFrameReordering", true);
     sendEsetInt("AllowFrameReordering", 1);
@@ -1361,9 +1386,11 @@ static void testVtEncode(GuestHarness &g, uint32_t codec, uint32_t w, uint32_t h
         IOLockUnlock(&gDeviceLock);
     }
 
-    /* Create initial NV12 source surface: '420v' for H.264, '420f' (Camera full-range!) for HEVC Frame 1; requirePort=true tests XPC holder path too! */
+    /* Create initial NV12 source surface: '420v' for H.264 (kIOReturnBadArgument, matching macOS 27.3 26C62 XPC surfaces),
+     * '420f' (Camera full-range!) for HEVC Frame 1 (kIOReturnNotPermitted fallback). */
     const uint32_t firstFmt = isHevc ? cc("420f") : cc("420v");
-    FakeSurface *srcSurf = createSurface(500, firstFmt, w, h, !isHevc);
+    FakeSurface *srcSurf = createSurface(500, firstFmt, w, h,
+                                         isHevc ? kIOReturnNotPermitted : kIOReturnBadArgument);
     for (uint32_t y = 0; y < h; ++y)
         memset(srcSurf->mem + srcSurf->plane0Off + y * srcSurf->stride, 0x33, w);
     for (uint32_t y = 0; y < h / 2; ++y)
